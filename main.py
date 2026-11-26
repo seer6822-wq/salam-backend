@@ -1,5 +1,9 @@
 import io
 import os
+import json
+import base64
+import urllib.request
+import urllib.error
 import fitz  # PyMuPDF
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,16 +33,37 @@ def set_paragraph_rtl(paragraph, is_rtl: bool):
 
 
 def ai_generate(prompt: str, image_bytes: bytes = None) -> str:
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
-        return ""
-    from google import genai
-    from google.genai import types
-    client = genai.Client(api_key=api_key)
-    contents = [prompt]
+        raise ValueError("GEMINI_API_KEY is missing on server.")
+
+    parts = [{"text": prompt}]
     if image_bytes:
-        contents.append(types.Part.from_bytes(data=image_bytes, mime_type="image/png"))
-    return client.models.generate_content(model="gemini-2.5-flash", contents=contents).text
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/png",
+                "data": base64.b64encode(image_bytes).decode("utf-8"),
+            }
+        })
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    payload = json.dumps({"contents": [{"parts": parts}]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Gemini HTTP {e.code}: {err_body[:200]}")
 
 
 @app.post("/api/convert")
@@ -56,15 +81,19 @@ async def convert_pdf(
 
     for idx, page in enumerate(pdf_doc, start=1):
         text = page.get_text("text").strip()
+        if not text:
+            try:
+                pix = page.get_pixmap(dpi=150)
+                text = ai_generate(f"Extract all text accurately from this scanned page ({domain}).", pix.tobytes("png"))
+            except Exception:
+                pass
 
-        # OCR Vision fallback for scanned pages
-        if not text and os.getenv("GEMINI_API_KEY"):
-            pix = page.get_pixmap(dpi=150)
-            text = ai_generate(f"Extract all text accurately from this scanned page ({domain}).", pix.tobytes("png"))
-
-        if route in ("en2ar", "ar2en") and text and os.getenv("GEMINI_API_KEY"):
+        if route in ("en2ar", "ar2en") and text:
             target = "Arabic" if route == "en2ar" else "English"
-            text = ai_generate(f"Translate this {domain} academic page to {target}. Keep code/equations intact:\n\n{text}") or text
+            try:
+                text = ai_generate(f"Translate this {domain} academic page to {target}. Keep code/equations intact:\n\n{text}") or text
+            except Exception:
+                pass
 
         for para_text in [p for p in text.split("\n\n") if p.strip()]:
             p = word_doc.add_paragraph(para_text)
@@ -73,11 +102,10 @@ async def convert_pdf(
                 run.font.name = "Arial" if is_rtl else "Times New Roman"
                 run.font.size = Pt(12)
 
-        # Reconstruct real Word tables from PDF tables
         try:
             for tab in page.find_tables():
                 rows = tab.extract()
-                if rows and len(rows) > 0:
+                if rows:
                     w_table = word_doc.add_table(rows=len(rows), cols=len(rows[0]))
                     w_table.style = "Table Grid"
                     for r_i, row in enumerate(rows):
@@ -108,5 +136,8 @@ async def convert_pdf(
 
 @app.post("/api/chat")
 async def chat_pdf(req: ChatRequest):
-    ans = ai_generate(f"Answer concisely with page citations based on:\n{req.context}\n\nQuestion: {req.question}")
-    return JSONResponse({"answer": ans or "يرجى ضبط مفتاح GEMINI_API_KEY على الخادم."})
+    try:
+        ans = ai_generate(f"{req.question}\n\nText:\n{req.context}")
+        return JSONResponse({"answer": ans})
+    except Exception as e:
+        return JSONResponse({"answer": "", "error": str(e)}, status_code=200)
