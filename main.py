@@ -107,4 +107,24 @@ ALLOWED_PROXIES = [
 ]
 
 
-def
+def _check_one_proxy(item: dict):
+    host = str(item.get("host") or "").strip()
+    port = int(item.get("port") or 443)
+    if not host:
+        return None
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=2.0):
+            ms = int((time.monotonic() - t0) * 1000)
+            return {**item, "host": host, "port": port, "rtt_ms": ms, "alive": True}
+    except Exception:
+        return None
+
+
+@app.get("/api/check-proxies")
+@app.post("/api/check-proxies")
+def check_proxies(payload: Optional[dict] = None):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [r for r in pool.map(_check_one_proxy, ALLOWED_PROXIES) if r is not None]
+    results.sort(key=lambda x: x["rtt_ms"])
+    return {"alive": results, "checked": len(ALLOWED_PROXIES)}
