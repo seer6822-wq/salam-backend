@@ -1,13 +1,16 @@
 import os
 import json
+import socket
+import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Salam Academic Backend")
+app = FastAPI(title="Salam Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -92,30 +95,16 @@ def chat(req: ChatRequest):
     prompt = f"{req.question}\n\n{req.context}".strip() if req.context else req.question
     answer, error = call_gemini(prompt, req.image_base64, req.mime_type)
     return {"answer": answer, "error": error}
-import socket
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 
-def _check_one_proxy(item: dict):
-    host = str(item.get("host") or item.get("server") or "").strip()
-    port = int(item.get("port") or 443)
-    if not host:
-        return None
-    t0 = time.monotonic()
-    try:
-        with socket.create_connection((host, port), timeout=1.5):
-            ms = int((time.monotonic() - t0) * 1000)
-            return {**item, "host": host, "port": port, "rtt_ms": ms, "alive": True}
-    except Exception:
-        return None
+ALLOWED_PROXIES = [
+    {
+        "name": "سيرفر سلام الرسمي (فرنسا)",
+        "host": "193.42.60.231",
+        "port": 443,
+        "country": "FR",
+    }
+]
 
 
-@app.post("/api/check-proxies")
-def check_proxies(payload: dict):
-    items = payload.get("proxies") or []
-    items = items[:25]
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        results = [r for r in pool.map(_check_one_proxy, items) if r is not None]
-    results.sort(key=lambda x: x["rtt_ms"])
-    return {"alive": results, "checked": len(items)}
+def
